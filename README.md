@@ -1,32 +1,41 @@
-# Syncytia Model
+# Syncytia model
 
-Python-based ODE model for fitting digitized experimental curves of syncytia formation and cell index dynamics.
+Fits a five-compartment Erlang two-step fusion model to digitized curves. The
+current implementation is `syncytia-model.py`; earlier model variants remain in
+Git history.
 
-This repository contains:
-- Digitized CSV data extracted from published figures
-- A mechanistic ODE model with fusion intermediates and cell death
-- Single-curve and multi-curve fitting with shared biological parameters
+## Reproduce locally
 
----
+Use Python 3.14 and install the pinned environment with
+`python -m pip install -r requirements.txt`. Then run:
 
-## Model Summary
+```sh
+python -m unittest discover -s tests -v
+MPLBACKEND=Agg python syncytia-model.py --data 'Fig.csvs/*.csv'
+```
 
-The model describes syncytia formation using an Erlang two-step fusion process with an explicit death term.
+The second command writes panel PNGs to the current directory. Raw CSVs remain
+unchanged. Both headered and headerless files retain every numeric observation;
+malformed or nonfinite observations fail with their source line. Preprocessing
+sorts times, subtracts the first value, and normalizes to the observed range by
+default. The initial model state is at the first retained observation time, not
+necessarily the experimental time zero. Fitting now retains the formerly dropped
+first row of headerless CSVs, so previous fitted metrics and plots must be rerun.
 
-### State Variables
-- **D** — Donor cells  
-- **A** — Acceptor cells  
-- **F1** — Fusion intermediate (stage 1)  
-- **F2** — Fusion intermediate (stage 2)  
-- **S** — Syncytia  
-- **X** — Dead / lost cells  
+## Numerical checks and limitations
 
-### Key Parameters
-- `gamma` — Fusion initiation rate  
-- `k` — Erlang transition rate  
-- `delta` — Death / loss rate  
-- `rA` — Optional acceptor growth rate  
-- `K` — Carrying capacity  
-- `gamma2` — Secondary fusion rate  
+Tests cover all headerless source files, invalid inputs, preservation of raw
+arrays, the analytic living-mass identity `M(t)=M(0) exp(-delta t)`, absence of
+signal without fusion, and convergence under tighter ODE tolerances. Failed ODE
+integrations and undefined observables are rejected. These are computational
+checks, not validation against new experimental measurements.
 
-Observed signal is modeled as:
+The states are donors D, acceptors A, fusion intermediates F1/F2, and syncytia S.
+The observable is `S/(D+A+F1+F2)`; it can exceed one and is not a bounded cell
+fraction. All living compartments share one death rate. Fusion terms conserve
+living mass; death removes it. Digitization uncertainty, sampling dependence,
+parameter identifiability and agreement of the observable with a physical cell
+index remain unvalidated. Normalizing each curve changes its noise structure.
+The printed `chi^2` uses residual-estimated variance and is not an independent
+goodness-of-fit test or a calibrated p-value. AIC values are exploratory and
+should not support causal or clinical claims.

@@ -4,7 +4,8 @@ import numpy as np
 import scipy
 import csv
 import matplotlib.pyplot as plt
-from scipy.integrate import odeint
+from scipy.integrate import odeint, ODEintWarning
+import warnings
 import argparse
 import os
 import glob
@@ -27,15 +28,40 @@ def ode_list(li,t,gamma,k_val,death_parameter):
     return [dDdt, dAdt, dF1dt, dF2dt, dSdt]
 
 #Shared model integration: unpack parameters, integrate the ODE, return the observed signal S/(D+A+F1+F2)
-def simulate_y_values(li, t_vals):
-    donor = li[0]
-    gamma = li[1]
-    k_val = li[2]
-    death_parameter = li[3]
+def simulate_y_values(li, t_vals, *, rtol=None, atol=None):
+    """Integrate from the first supplied time; reject failed/undefined solutions.
 
-    vals = odeint(ode_list,[donor, 1-donor, 0, 0, 0], t_vals, args = (gamma, k_val, death_parameter), mxstep=5000)
-    y_vals = vals[:,4] / (vals[:,0] + vals[:,1] + vals[:,2] + vals[:,3])
-    return y_vals
+    Optional tolerances support numerical convergence checks. Defaults retain
+    scipy.odeint's historical settings. The observable is a ratio, not a
+    fraction of all cells, and may exceed one.
+    """
+    parameters = np.asarray(li, dtype=float)
+    times = np.asarray(t_vals, dtype=float)
+    if parameters.shape != (4,) or not np.isfinite(parameters).all():
+        raise ValueError("expected four finite model parameters")
+    donor, gamma, k_val, death_parameter = parameters
+    if not 0 <= donor <= 1 or np.any(parameters[1:] < 0):
+        raise ValueError("donor must be in [0, 1] and rates must be nonnegative")
+    if (times.ndim != 1 or times.size == 0 or not np.isfinite(times).all()
+            or np.any(np.diff(times) < 0)):
+        raise ValueError("times must be a nonempty finite nondecreasing vector")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ODEintWarning)
+        vals, info = odeint(
+            ode_list, [donor, 1-donor, 0, 0, 0], times,
+            args=(gamma, k_val, death_parameter), mxstep=5000,
+            rtol=rtol, atol=atol, full_output=True,
+        )
+    if times.size > 1 and info["message"] != "Integration successful.":
+        raise ValueError(f"ODE integration failed: {info['message']}")
+    denominator = vals[:, :4].sum(axis=1)
+    if not np.isfinite(vals).all() or np.any(denominator <= 0):
+        raise ValueError("ODE solution has nonfinite states or undefined observable")
+    result = vals[:, 4] / denominator
+    if not np.isfinite(result).all():
+        raise ValueError("ODE observable is nonfinite")
+    return result
 
 #Taking optimize values and getting y values 
 def true_y_values(li, t_vals):
@@ -48,28 +74,54 @@ def aic(li, SSR, m):
     return 2*m + n*(1.0 + np.log(2*np.pi*sigma2))
 
 def read_csv_two_cols(path):
-    file = open(path, newline='')
-    csvreader = csv.reader(file)
-    header = next(csvreader, None)
+    """Keep every numeric observation in headered or headerless CSVs.
+
+    Only a nonnumeric first nonblank row may be a header. Malformed or
+    nonfinite observations fail with their source line instead of silently
+    changing the fitted dataset.
+    """
     rows = []
-    for row in csvreader:
-        if row is None or len(row) < 2:
-            continue
-        try:
-            rows.append([float(row[0]), float(row[1])])
-        except:
-            continue
-    file.close()
-    arr = np.array(rows, dtype=float)
-    return arr, header
+    header = None
+    with open(path, newline="", encoding="utf-8-sig") as handle:
+        for line, row in enumerate(csv.reader(handle), start=1):
+            if not row or not any(cell.strip() for cell in row):
+                continue
+            if len(row) < 2:
+                raise ValueError(f"{path}:{line}: expected at least two columns")
+            try:
+                pair = [float(row[0]), float(row[1])]
+            except ValueError as error:
+                def is_numeric(cell):
+                    try:
+                        float(cell)
+                        return True
+                    except ValueError:
+                        return False
+                if header is None and not rows and not any(is_numeric(cell) for cell in row[:2]):
+                    header = row
+                    continue
+                raise ValueError(f"{path}:{line}: nonnumeric observation") from error
+            if not np.isfinite(pair).all():
+                raise ValueError(f"{path}:{line}: nonfinite observation")
+            rows.append(pair)
+    if not rows:
+        raise ValueError(f"{path}: no numeric observations")
+    return np.asarray(rows, dtype=float), header
 
 def preprocess(arr, max_time=None, baseline=True, normalize=True, invert=False):
-    arr_sorted = sorted(arr, key = lambda x: x[0])
-    arr2 = np.array(arr_sorted, dtype=float)
+    arr = np.asarray(arr, dtype=float)
+    if arr.ndim != 2 or arr.shape[1] != 2 or not np.isfinite(arr).all():
+        raise ValueError("expected a finite two-column observation array")
+    arr2 = arr[np.argsort(arr[:, 0], kind="stable")].copy()
 
     if max_time is not None:
         cut = (arr2[:,0] <= float(max_time))
+        if not np.isfinite(max_time):
+            raise ValueError("max_time must be finite")
         arr2 = arr2[np.where(cut)[0]]
+
+    if len(arr2) < 2 or np.unique(arr2[:, 0]).size < 2:
+        raise ValueError("at least two distinct observation times are required")
 
     if baseline and len(arr2) > 0:
         key = arr2[0,1]
@@ -105,7 +157,10 @@ def fit_one(final_arr):
         if gamma_SSR <= 0 or k_val_SSR <= 0 or death_parameter_SSR < 0:
             return 1e18
 
-        y_predicted_val = simulate_y_values(li, t_vals)
+        try:
+            y_predicted_val = simulate_y_values(li, t_vals)
+        except (ValueError, ODEintWarning, FloatingPointError):
+            return 1e18
         p = np.mean((check - y_predicted_val)**2)
         return p
 
@@ -197,6 +252,7 @@ def main():
             opti, observed, SSR, sigma, chi2, AIC = fit_one(final_arr)
 
             print(os.path.basename(path))
+            print("optimizer_success", bool(opti.success), str(opti.message))
             print("fun", opti.fun)
             print("death_parameter", opti.x[3])
             print("sigma", sigma)
